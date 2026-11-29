@@ -1,7 +1,7 @@
 package server
 
 import (
-	"reflect"
+	"math"
 	"testing"
 	"time"
 
@@ -9,52 +9,58 @@ import (
 )
 
 // These tests assume little-endian input.
-// Expected values are raw ADC counts, not converted magnetic field values.
+// Expected ADC counts are converted into millitesla before comparison.
 func TestHandleFluxData_DecodeLittleEndian(t *testing.T) {
 	tests := []struct {
 		name    string
 		payload []byte
-		want    []int16
+		want    []float64
 	}{
 		{
 			name:    "zero",
 			payload: []byte{0x00, 0x00},
-			want:    []int16{0},
+			want:    []float64{parseFluxData(0)},
 		},
 		{
 			name:    "positive value",
 			payload: []byte{0x01, 0x00},
-			want:    []int16{1},
+			want:    []float64{parseFluxData(1)},
 		},
 		{
 			name:    "byte order",
 			payload: []byte{0x00, 0x01},
-			want:    []int16{256},
+			want:    []float64{parseFluxData(256)},
 		},
 		{
 			name:    "negative value",
 			payload: []byte{0xFF, 0xFF},
-			want:    []int16{-1},
+			want:    []float64{parseFluxData(-1)},
 		},
 		{
 			name:    "maximum signed value",
 			payload: []byte{0xFF, 0x7F},
-			want:    []int16{32767},
+			want:    []float64{parseFluxData(32767)},
 		},
 		{
 			name:    "minimum signed value",
 			payload: []byte{0x00, 0x80},
-			want:    []int16{-32768},
+			want:    []float64{parseFluxData(-32768)},
 		},
 		{
 			name:    "multiple samples preserve order",
 			payload: []byte{0x01, 0x00, 0xFF, 0xFF, 0x00, 0x01},
-			want:    []int16{1, -1, 256},
+			want: []float64{
+				parseFluxData(1),
+				parseFluxData(-1),
+				parseFluxData(256),
+			},
 		},
 	}
 
 	mac := [6]byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF}
 	timestamp := time.Date(2026, time.November, 1, 12, 0, 0, 0, time.UTC)
+
+	const tolerance = 1e-9
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -75,13 +81,26 @@ func TestHandleFluxData_DecodeLittleEndian(t *testing.T) {
 
 			record := measurements[0]
 
-			readings, ok := record["raw_data"].([]int16)
+			readings, ok := record["raw_data"].([]float64)
 			if !ok {
-				t.Fatalf("raw_data has type %T, want []int16", record["raw_data"])
+				t.Fatalf("raw_data has type %T, want []float64", record["raw_data"])
 			}
 
-			if !reflect.DeepEqual(readings, tt.want) {
-				t.Errorf("raw_data = %v, want %v", readings, tt.want)
+			if len(readings) != len(tt.want) {
+				t.Fatalf("got %d readings, want %d", len(readings), len(tt.want))
+			}
+
+			for i, reading := range readings {
+				if math.IsNaN(reading) ||
+					math.IsInf(reading, 0) ||
+					math.Abs(reading-tt.want[i]) > tolerance {
+					t.Errorf(
+						"raw_data[%d] = %v, want %v",
+						i,
+						reading,
+						tt.want[i],
+					)
+				}
 			}
 
 			if record["sensor_id"] != model.MacToString(mac) {
@@ -92,6 +111,7 @@ func TestHandleFluxData_DecodeLittleEndian(t *testing.T) {
 			if !ok {
 				t.Fatalf("time has type %T, want time.Time", record["time"])
 			}
+
 			if !gotTime.Equal(timestamp) {
 				t.Errorf("time = %v, want %v", gotTime, timestamp)
 			}
