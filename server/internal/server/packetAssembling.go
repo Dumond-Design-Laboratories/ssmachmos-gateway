@@ -14,6 +14,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -235,7 +236,12 @@ func handleData(dataType string, _ bluetooth.Connection, address string, _mtu in
 	// Each record maps a field name to a value, such as a timestamp or sample array.
 	var measurements []map[string]interface{}
 	if dataType == "vibration" {
-		measurements = handleVibrationData(transmitData)
+		var vibrationErr error
+		measurements, vibrationErr = handleVibrationData(transmitData)
+		if vibrationErr != nil {
+			out.Logger.Println("Error:", vibrationErr)
+			return
+		}
 	} else if dataType == "temperature" {
 		measurements = handleTemperatureData(transmitData)
 	} else if dataType == "audio" {
@@ -277,11 +283,12 @@ func handleData(dataType string, _ bluetooth.Connection, address string, _mtu in
 		out.Logger.Println("Error sending data to server")
 
 		// Read and log the response body to help diagnose the failure.
-		// TODO: ContentLength can be -1, and one Read may not return the whole body.
-		body := make([]byte, resp.ContentLength)
-		resp.Body.Read(body)
-		out.Logger.Println(string(body))
-
+		readBytes, readErr := io.ReadAll(resp.Body)
+		if readErr != nil {
+			out.Logger.Println("Error reading response body:", readErr)
+		} else {
+			out.Logger.Println(string(readBytes))
+		}
 		// Preserve the measurement JSON for a future upload attempt.
 		if err := saveUnsentMeasurements(jsonData, transmitData.timestamp); err != nil {
 			out.Logger.Println(err)
@@ -295,10 +302,16 @@ func handleData(dataType string, _ bluetooth.Connection, address string, _mtu in
 
 // Converts raw vibration samples into three measurement records, one per axis.
 // Each sample contains six bytes: two for X, two for Y, and two for Z.
-func handleVibrationData(transmitData Transmission) []map[string]interface{} {
+func handleVibrationData(transmitData Transmission) ([]map[string]interface{}, error) {
 	// Conversion factor used for the accelerometer's 8G range.
 	convRange8G := .000244
+
 	rawData := transmitData.packets
+	if len(rawData)%6 != 0 {
+		out.Logger.Println("Invalid vibration data received, length is not a multiple of 6 bytes:", len(rawData))
+		return nil, errors.New("Invalid vibration data length")
+	}
+
 	numberOfMeasurements := len(rawData) / 6
 
 	out.Logger.Println("Vibration data consists of", len(rawData), "bytes =", numberOfMeasurements, "measurements.")
@@ -306,7 +319,6 @@ func handleVibrationData(transmitData Transmission) []map[string]interface{} {
 	// Allocate a separate sample array for each axis.
 	x, y, z := make([]float64, numberOfMeasurements), make([]float64, numberOfMeasurements), make([]float64, numberOfMeasurements)
 
-	// TODO: Reject data whose length is not a multiple of six before this loop.
 	// An incomplete final sample would cause an out-of-range access.
 	for i := 0; i < len(rawData); i += 6 {
 		//out.Logger.Println(rawData[i:i+6])
@@ -349,7 +361,7 @@ func handleVibrationData(transmitData Transmission) []map[string]interface{} {
 		},
 	)
 
-	return measurements
+	return measurements, nil
 }
 
 // Converts a two-byte temperature reading into a measurement record.
