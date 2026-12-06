@@ -53,7 +53,6 @@ type Transmission struct {
 
 // Coordinates access to the shared transmission map.
 // RLock allows readers; Lock provides exclusive access for changes.
-// TODO: Some accesses below are not protected by this mutex.
 var transmissionMutex sync.RWMutex
 
 // https://go.dev/doc/faq#atomic_maps
