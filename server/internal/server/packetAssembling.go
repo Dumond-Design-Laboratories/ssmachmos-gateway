@@ -74,29 +74,16 @@ func startWatchdog() {
 		time.Sleep(1 * time.Second)
 		now := time.Now().Unix()
 
-		transmissionMutex.RLock()
+		transmissionMutex.Lock()
 		for mac, transmission := range transmissions {
-			// Release the read lock before potentially acquiring a write lock.
-			transmissionMutex.RUnlock()
-
-			// TODO: Recheck the entry's activity after acquiring the write lock.
-			// Another handler could update or remove it after this snapshot was read.
 			if !transmission.stale && now-transmission.lastActivity >= TRANSMISSION_TIMEOUT {
-				transmissionMutex.Lock()
-
 				// Map values are structs, so update a local copy and store it back.
-				t := transmissions[mac]
-				t.stale = true
-				transmissions[mac] = t
-
-				transmissionMutex.Unlock()
+				transmission.stale = true
+				transmissions[mac] = transmission
 				out.Logger.Printf("Idle timeout transmission for %s datatype %s", model.MacToString(mac), transmission.dataType)
 			}
-
-			// Reacquire the read lock before continuing the map iteration.
-			transmissionMutex.RLock()
 		}
-		transmissionMutex.RUnlock()
+		transmissionMutex.Unlock()
 	}
 }
 
@@ -107,9 +94,9 @@ func startWatchdog() {
 // is reached or exceeded; otherwise returns an empty Transmission and false.
 func savePacket(data []byte, macAddress [6]byte, dataType string) (t Transmission, ok bool) {
 	// Look up any transmission already being assembled for this device.
-	transmissionMutex.RLock()
+	transmissionMutex.Lock()
+	defer transmissionMutex.Unlock()
 	transmission, exists := transmissions[macAddress]
-	transmissionMutex.RUnlock()
 
 	if exists == false || transmission.stale == true {
 		out.Logger.Println("COLLECT-START:" + model.MacToString(macAddress))
@@ -133,7 +120,6 @@ func savePacket(data []byte, macAddress [6]byte, dataType string) (t Transmissio
 
 		// Sensor-provided timestamp decoding is currently disabled.
 		//timestamp := int64(binary.LittleEndian.Uint64(data[8:16]))
-		transmissionMutex.Lock()
 
 		// Start a fresh transmission with an empty measurement buffer.
 		// The header itself is not appended to packets.
@@ -149,13 +135,10 @@ func savePacket(data []byte, macAddress [6]byte, dataType string) (t Transmissio
 			lastActivity:      time.Now().Unix(),
 			stale:             false,
 		}
-		transmissionMutex.Unlock()
-		// TODO: Protect these map reads with the transmission mutex.
 		out.Logger.Println("Received collection header")
 		out.Logger.Println("DataType:", transmissions[macAddress].dataType)
 		out.Logger.Println("Total expected length:", transmissions[macAddress].totalLength)
 	} else {
-		transmissionMutex.Lock()
 
 		// Subsequent packets contain measurement bytes.
 		// Append them in arrival order, update the count, and reset the idle timer.
@@ -165,7 +148,6 @@ func savePacket(data []byte, macAddress [6]byte, dataType string) (t Transmissio
 		transmission.lastActivity = time.Now().Unix()
 		transmissions[macAddress] = transmission
 
-		transmissionMutex.Unlock()
 		out.Logger.Println("Received packet from", model.MacToString(macAddress), "total", transmission.currentLength, "/", transmission.totalLength)
 	}
 
@@ -270,8 +252,6 @@ func handleData(dataType string, _ bluetooth.Connection, address string, _mtu in
 		}
 		return
 	}
-
-	// TODO: Close the response body on both successful and unsuccessful responses.
 
 	// Treat any HTTP status other than 200 as an unsuccessful upload.
 	if resp.StatusCode != 200 {
