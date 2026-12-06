@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path"
 	"slices"
@@ -61,9 +62,10 @@ type SensorLastSeen struct {
 // settings holds the recording settings for one measurement type.
 // SamplingFrequency is in Hz and SamplingDuration is in seconds.
 type settings struct {
-	Active            bool   `json:"active"`
-	SamplingFrequency uint32 `json:"sampling_frequency"`
-	SamplingDuration  uint16 `json:"sampling_duration"`
+	Active                 bool    `json:"active"`
+	SamplingFrequency      uint32  `json:"sampling_frequency"`
+	SamplingDuration       uint16  `json:"sampling_duration"`
+	ClockCorrectionPercent float32 `json:"clock_correction_percent"` // How much the sensor's clock is off, as a percentage of its speed
 }
 
 // Sensor is everything the gateway remembers about one approved sensor.
@@ -257,7 +259,6 @@ func RemoveSensor(mac [6]byte) error {
 
 // getDefaultSensor creates a new sensor with default settings for each type it supports.
 // OUT OF DATE: the publicKey parameter is from the old RSA design.
-// BUG: flux gets no default settings.
 func getDefaultSensor(mac [6]byte, types []string, collectionCapacity uint32 /*, publicKey *rsa.PublicKey*/) Sensor {
 	sensor := Sensor{
 		Mac:                     mac,
@@ -278,9 +279,10 @@ func getDefaultSensor(mac [6]byte, types []string, collectionCapacity uint32 /*,
 		switch t {
 		case "vibration":
 			sensor.Settings["vibration"] = settings{
-				Active:            true,
-				SamplingFrequency: 8000, // 8 kHz default
-				SamplingDuration:  1,
+				Active:                 true,
+				SamplingFrequency:      8000, // 8 kHz default
+				SamplingDuration:       1,
+				ClockCorrectionPercent: 0.0, // default to no clock correction
 			}
 		case "temperature":
 			sensor.Settings["temperature"] = settings{
@@ -288,8 +290,15 @@ func getDefaultSensor(mac [6]byte, types []string, collectionCapacity uint32 /*,
 			}
 		case "audio":
 			sensor.Settings["audio"] = settings{
-				Active:            true,
-				SamplingFrequency: 22110, // about 22 kHz default
+				Active:                 true,
+				SamplingFrequency:      22110, // about 22 kHz default
+				SamplingDuration:       1,
+				ClockCorrectionPercent: 0.0, // default to no clock correction
+			}
+		case "flux":
+			sensor.Settings["flux"] = settings{
+				Active:            false,
+				SamplingFrequency: 2000, // TODO: confirm with hardware
 				SamplingDuration:  1,
 			}
 		}
@@ -311,7 +320,6 @@ func AddSensor(mac [6]byte, types []string, collectionCapacity uint32) error {
 
 // SettingsBytes packs the sensor's settings into the bytes sent to it over Bluetooth.
 // Layout: active (1) + MAC (6) + sleep seconds (4) + 8 bytes per measurement type.
-// BUG: flux settings are skipped as an "unknown data type".
 func (sensor *Sensor) SettingsBytes() []byte {
 	response := []byte{}
 	if sensor.DeviceActive {
@@ -330,7 +338,7 @@ func (sensor *Sensor) SettingsBytes() []byte {
 		} else {
 			active = 0x00
 		}
-		// Type codes the sensor expects: 0x00 vibration, 0x01 audio, 0x02 temperature.
+		// Type codes the sensor expects: 0x00 vibration, 0x01 audio, 0x02 temperature, 0x03 flux
 		switch dataType {
 		case "vibration":
 			// 1 + 1 + 4 + 2 = 8
@@ -346,6 +354,11 @@ func (sensor *Sensor) SettingsBytes() []byte {
 			// Padded with zeros so every type takes 8 bytes.
 			// 							1	  2       3		4	  5	    6	  7     8
 			response = append(response, 0x02, active, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
+		case "flux":
+			// 1 + 1 + 4 + 2 = 8
+			response = append(response, 0x03, active)
+			response = binary.LittleEndian.AppendUint32(response, settings.SamplingFrequency)
+			response = binary.LittleEndian.AppendUint16(response, settings.SamplingDuration)
 		default:
 			out.Logger.Printf("%s [%s]: Parsing unknown data type %s", sensor.Name, MacToString(sensor.Mac), dataType)
 		}
@@ -356,7 +369,6 @@ func (sensor *Sensor) SettingsBytes() []byte {
 
 // UpdateSensorSetting changes one setting on a sensor and saves the file.
 // Settings are named like "name", "auto" (reset to defaults) or "vibration_sampling_frequency".
-// BUG: "flux_..." settings are rejected as an invalid data type.
 func UpdateSensorSetting(mac [6]byte, setting string, value string) error {
 	if Sensors == nil {
 		return errors.New("sensors is nil")
@@ -425,7 +437,7 @@ func UpdateSensorSetting(mac [6]byte, setting string, value string) error {
 	}
 
 	dataType := settingParts[0]
-	if dataType != "vibration" && dataType != "temperature" && dataType != "audio" {
+	if dataType != "vibration" && dataType != "temperature" && dataType != "audio" && dataType != "flux" {
 		return errors.New("invalid setting data type")
 	}
 	setting = strings.Join(settingParts[1:], "_")
@@ -468,6 +480,17 @@ func UpdateSensorSetting(mac [6]byte, setting string, value string) error {
 
 		setting := sensor.Settings[dataType]
 		setting.SamplingDuration = uint16(intValue)
+		sensor.Settings[dataType] = setting
+	case "clock_correction_percent":
+		floatValue, err := strconv.ParseFloat(value, 32)
+		if err != nil || math.IsNaN(floatValue) || math.IsInf(floatValue, 0) {
+			return errors.New("invalid value for clock_correction_percent setting (must be a float and not NaN or Inf)")
+		}
+		setting, ok := sensor.Settings[dataType]
+		if !ok {
+			return fmt.Errorf("sensor does not support measurement type %q", dataType)
+		}
+		setting.ClockCorrectionPercent = float32(floatValue)
 		sensor.Settings[dataType] = setting
 	default:
 		return errors.New("setting " + setting + " doesn't exist")

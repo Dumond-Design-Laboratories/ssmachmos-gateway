@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"time"
 )
 
 // GATEWAY_FILE is the file that stores the gateway's own settings.
@@ -34,6 +35,8 @@ type RequestBody struct {
 	GatewayPassword string                   `json:"gateway_password"`
 	Measurements    []map[string]interface{} `json:"measurements"`
 }
+
+var httpClient = &http.Client{Timeout: 30 * time.Second}
 
 // LoadSettings reads the gateway's settings from fileName into gateway.
 func LoadSettings(gateway *Gateway, fileName string) error {
@@ -80,24 +83,25 @@ func SetGatewayPassword(gateway *Gateway, password string) error {
 
 // TestGateway checks the cloud accepts the gateway's login by sending an
 // upload with no measurements. It returns nil if the cloud answers OK.
-// BUG: on success, resp.Body is never closed, which leaks a connection.
-// BUG: http.Post has no timeout, so this can hang forever if the cloud doesn't answer.
 func TestGateway(gateway *Gateway) error {
 	data, _ := json.Marshal(RequestBody{
 		GatewayId:       gateway.Id,
 		GatewayPassword: gateway.Password,
 	})
-	resp, err := http.Post(gateway.HTTPEndpoint, "application/json", bytes.NewBuffer(data))
+	resp, err := httpClient.Post(gateway.HTTPEndpoint, "application/json", bytes.NewBuffer(data))
 
-	if err == nil && resp.StatusCode == http.StatusOK {
-		return nil
-	}
 	if err != nil {
 		return err
 	}
+
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusOK {
+		return nil
+	}
+
 	// Note: this "bytes" variable hides the bytes package from here on.
 	bytes, _ := io.ReadAll(resp.Body)
-	defer resp.Body.Close()
 	return errors.New(fmt.Sprintf("HTTP Status %d - %s", resp.StatusCode, string(bytes)))
 }
 
